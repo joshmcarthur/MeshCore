@@ -50,4 +50,13 @@ resumes after a crash or flat battery, losing at most 12 points or 2 minutes. Th
 route and exports GPX. Serve that folder over https and open it in Chrome or Edge, or in Bluefy on an iPhone.
 
 ## Development
-`test/test_track_beacon/run.sh` simulates hikes on a PC.
+`test/test_track_beacon/run.sh` simulates hikes on a PC. `tools/track_beacon/build.sh` runs that and builds the firmware.
+
+This branch is a small patch on top of a MeshCore `companion-v*` release, and keeps itself up to date:
+
+* Every day, `track-beacon-update.yml` looks for a new release. It rebases on it, tests, builds, then pushes the branch and
+  a `track-beacon-v*` tag. If any step fails, the branch stays as it was and an issue is opened.
+* `track-beacon-build.yml` publishes the firmware for each such tag as a pre-release. It has not run on a device at that point.
+* To publish your own changes, push a tag like `track-beacon-v1.19.0-2`.
+
+Because the branch is rebased, update a clone with `git pull --rebase`. Always base it on a release tag, not on `main`.

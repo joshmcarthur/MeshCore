@@ -1,0 +1,116 @@
+# When MeshCore makes a new companion release: rebase on it, test, build, then push and tag.
+# The tag makes track-beacon-build.yml publish the firmware. Opens an issue if it needs a person.
+name: Track beacon update
+
+on:
+  schedule:
+    - cron: '17 19 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: track-beacon-update
+
+jobs:
+  # Runs code from upstream, so this job gets no keys
+  rebase:
+    runs-on: ubuntu-latest
+    outputs:
+      base: ${{ steps.update.outputs.base }}
+      latest: ${{ steps.update.outputs.latest }}
+      old_sha: ${{ steps.update.outputs.old_sha }}
+      changed: ${{ steps.update.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: track-beacon
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Rebase on the newest release
+        id: update
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          bash tools/track_beacon/update.sh
+      - name: Pack the branch
+        if: steps.update.outputs.changed == 'true'
+        run: git bundle create "$RUNNER_TEMP/branch.bundle" track-beacon "^$OLD_SHA"
+        env:
+          OLD_SHA: ${{ steps.update.outputs.old_sha }}
+      - uses: actions/setup-python@v6
+        if: steps.update.outputs.changed == 'true'
+        with:
+          python-version: '3.13'
+      - name: Test and build
+        if: steps.update.outputs.changed == 'true'
+        run: |
+          pip install platformio
+          bash tools/track_beacon/build.sh
+      - uses: actions/upload-artifact@v7
+        if: steps.update.outputs.changed == 'true'
+        with:
+          name: branch
+          path: ${{ runner.temp }}/branch.bundle
+
+  push:
+    needs: rebase
+    if: needs.rebase.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      # A deploy key, because GITHUB_TOKEN may not push changes to workflow files, and releases often have some
+      - uses: actions/checkout@v6
+        with:
+          ref: track-beacon
+          fetch-depth: 0
+          ssh-key: ${{ secrets.TRACK_BEACON_DEPLOY_KEY }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: branch
+          path: ${{ runner.temp }}
+      - name: Push branch and tag
+        env:
+          LATEST: ${{ needs.rebase.outputs.latest }}
+          OLD_SHA: ${{ needs.rebase.outputs.old_sha }}
+        run: |
+          git fetch "$RUNNER_TEMP/branch.bundle" track-beacon
+          # refuses if someone pushed in the meantime; the next run picks that up
+          git push --atomic --force-with-lease="track-beacon:$OLD_SHA" origin \
+            "FETCH_HEAD:refs/heads/track-beacon" "FETCH_HEAD:refs/tags/track-beacon-${LATEST#companion-}"
+
+  report:
+    needs: [rebase, push]
+    if: failure()
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Open an issue, once
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BASE: ${{ needs.rebase.outputs.base }}
+          LATEST: ${{ needs.rebase.outputs.latest }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Update to ${LATEST:-the newest MeshCore release} needs a hand"
+          if gh issue list --state open --limit 100 --json title --jq '.[].title' | grep -qxF "$title"; then exit 0; fi
+          gh issue create --title "$title" --body "The automatic update stopped: $RUN
+
+          The branch is unchanged, still on ${BASE:-the previous release}. If it is a conflict:
+
+              git fetch upstream --tags
+              git rebase --onto $LATEST $BASE track-beacon
+              bash tools/track_beacon/build.sh
+              git push --force-with-lease origin track-beacon
+              git tag track-beacon-${LATEST#companion-} && git push origin track-beacon-${LATEST#companion-}"
+
+  # GitHub switches off schedules in public repos after 60 days without activity. This resets that clock
+  keepalive:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/track-beacon-update.yml/enable"
+        env:
+          GH_TOKEN: ${{ github.token }}
