@@ -329,6 +329,10 @@ void setup() {
 #endif
 #endif
 
+#ifdef TRACK_BEACON
+  the_mesh.beginTracker();
+#endif
+
   board.onBootComplete();
 }
 

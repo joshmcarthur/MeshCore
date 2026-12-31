@@ -132,6 +132,25 @@ switch(t){
 //  Serial.println((int) t);
 }
 
+#ifdef TRACK_BEACON
+#include <helpers/track/TrackBeacon.h>
+
+void UITask::onTrackerFeedback(int f) {
+  const char* tune = NULL;
+  switch ((track::Feedback)f) {
+    case track::Feedback::started:  tune = "trkon:d=16,o=6,b=140:c,e,g,8c7"; break;
+    case track::Feedback::stopped:  tune = "trkoff:d=16,o=6,b=140:c7,g,e,8c"; break;
+    case track::Feedback::started_not_sending:   tune = "trknk:d=16,o=6,b=140:c,e,g,8c7,8p,8c,8c"; break;   // no usable channel
+  }
+#ifdef PIN_BUZZER
+  if (tune) buzzer.play(tune);
+#endif
+#ifdef HAS_DRV2605
+  vibration.trigger(!vibration.isQuiet());
+#endif
+}
+#endif
+
 void UITask::onQueueSizeChanged(int msgcount) {
   _msgcount = msgcount;
   if (msgcount == 0) {
@@ -418,6 +437,10 @@ void UITask::userLedHandler() {
         statusLedWrite(255, 90, 0);     // amber: unread messages
       } else if (hasConnection()) {
         statusLedWrite(0, 0, 255);      // blue: app connected
+#ifdef TRACK_BEACON
+      } else if (the_mesh->isTracking()) {
+        statusLedWrite(255, 0, 160);    // magenta: recording a track
+#endif
       } else {
         statusLedWrite(0, 255, 0);      // green: heartbeat
       }
@@ -468,6 +491,8 @@ void UITask::shutdown(bool restart){
     buzzer.loop();
 
   #endif // PIN_BUZZER
+
+  the_mesh->prepareShutdown();
 
   if (restart) {
     _board->reboot();
@@ -616,6 +641,10 @@ void UITask::handleButtonTriplePress() {
 
 void UITask::handleButtonQuadruplePress() {
   MESH_DEBUG_PRINTLN("UITask: quad press triggered");
+#ifdef TRACK_BEACON
+  the_mesh->toggleTracking();    // looks after GPS power itself
+  return;
+#endif
   if (_sensors != NULL) {
     // toggle GPS onn/off
     int num = _sensors->getNumSettings();

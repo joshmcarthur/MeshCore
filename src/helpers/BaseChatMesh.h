@@ -184,6 +184,9 @@ public:
 
   virtual void savePrefs() { }
   virtual void enterCLIRescue() { }
+  virtual void prepareShutdown() { }   // last chance to write out unsaved data
+  virtual void toggleTracking() { }
+  virtual bool isTracking() const { return false; }
 
   void loop();
 };

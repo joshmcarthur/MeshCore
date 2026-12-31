@@ -526,9 +526,15 @@ void MyMesh::onCLICommandRecv(const ContactInfo &from, mesh::Packet *pkt, uint32
                                const char *text, char* reply) {
   markConnectionActive(from); // in case this is from a server, and we have a connection
   if (from.isRemoteCLIAllowed()) {
+#ifdef TRACK_BEACON
+    _remote_cli = true;
+#endif
     if (!handleCommand(text, sender_timestamp, reply)) {
       strcat(reply, "Unknown command");   // reply may have cmd prefix from 'text'
     }
+#ifdef TRACK_BEACON
+    _remote_cli = false;
+#endif
   } else {
     queueMessage(from, TXT_TYPE_CLI_COMMAND, pkt, sender_timestamp, NULL, 0, text);
   }
@@ -584,6 +590,15 @@ void MyMesh::onChannelMessageRecv(const mesh::GroupChannel &channel, mesh::Packe
     _listener->onQueueSizeChanged(offline_queue_len);
   }
 }
+
+#ifdef TRACK_BEACON
+void MyMesh::beginTracker() {
+  FILESYSTEM* fs = _store->getSecondaryFS();
+  track_host.begin(*this, fs ? fs : _store->getPrimaryFS());
+  tracker.begin(track_host);
+}
+
+#endif
 
 void MyMesh::onChannelDataRecv(const mesh::GroupChannel &channel, mesh::Packet *pkt, uint16_t data_type,
                                const uint8_t *data, size_t data_len) {
@@ -1504,6 +1519,7 @@ void MyMesh::handleCmdFrame(size_t len) {
     if (dirty_contacts_expiry) { // is there are pending dirty contacts write needed?
       saveContacts();
     }
+    prepareShutdown();
     board.reboot();
   } else if (cmd_frame[0] == CMD_GET_BATT_AND_STORAGE) {
     uint8_t reply[11];
@@ -2093,12 +2109,22 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
     return true;
   }
 
+#ifdef TRACK_BEACON
+  if (strncmp(command, "trk", 3) == 0 && _remote_cli) {   // routes stay on the device
+    strcpy(reply, "Error, local only");
+    return true;
+  }
+  if (tracker.handleCommand(command, reply)) return true;
+#endif
+
   if (strcmp(command, "reboot") == 0) {
+    prepareShutdown();
     board.reboot(); // doesn't return
     return true;
   }
 
   if (strcmp(command, "poweroff") == 0 || strcmp(command, "shutdown") == 0) {
+    prepareShutdown();
     board.powerOff(); // doesn't return
     return true;
   }
@@ -2555,6 +2581,7 @@ void MyMesh::checkCLIRescueCmd() {
       }
 
     } else if (strcmp(cli_command, "reboot") == 0) {
+      prepareShutdown();
       board.reboot();  // doesn't return
     } else {
       Serial.println("  Error: unknown command");
@@ -2593,6 +2620,9 @@ void MyMesh::checkSerialInterface() {
 
 void MyMesh::loop() {
   BaseChatMesh::loop();
+#ifdef TRACK_BEACON
+  tracker.loop();
+#endif
 
   if (_cli_rescue) {
     checkCLIRescueCmd();

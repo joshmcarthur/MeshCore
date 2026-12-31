@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Track beacon</title>
+<style>
+  :root { --bg:#f3f5f1; --card:#fff; --ink:#1c2620; --dim:#5c6a61; --line:#d5dcd4; --me:#0b6e4f; --peer:#c2410c; --warn:#a11d1d; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#121815; --card:#1b2420; --ink:#e6ede8; --dim:#9aaaa0; --line:#313d37; --me:#4fd1a1; --peer:#fb9a5b; --warn:#ff8f8f; } }
+  * { box-sizing:border-box }
+  body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.45 system-ui,sans-serif }
+  main { max-width:760px; margin:0 auto; padding:max(16px,env(safe-area-inset-top)) 16px max(16px,env(safe-area-inset-bottom)) }
+  a { color:var(--me) } [hidden] { display:none !important }
+  h1 { font-size:22px; margin:4px 0 12px } h2 { font-size:16px; margin:0 0 8px }
+  section { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px; margin-bottom:12px }
+  .row { display:flex; flex-wrap:wrap; gap:8px; align-items:center }
+  button { font:inherit; min-height:44px; padding:0 16px; border-radius:8px; border:1px solid var(--line); background:transparent; color:var(--ink); cursor:pointer }
+  button.main { background:var(--me); border-color:var(--me); color:var(--bg); font-weight:600 }
+  button:disabled { opacity:.45; cursor:default }
+  input { font:inherit; min-height:44px; padding:0 10px; border-radius:8px; border:1px solid var(--line); background:var(--bg); color:var(--ink); flex:1; min-width:180px }
+  canvas { width:100%; height:340px; display:block; border-radius:8px; background:var(--bg) }
+  .dim { color:var(--dim); font-size:14px } .err { color:var(--warn) }
+  .mono { font-family:ui-monospace,monospace; overflow-wrap:anywhere }
+  .track { display:flex; justify-content:space-between; align-items:center; gap:8px; padding:8px 0; border-top:1px solid var(--line) }
+  .dot { display:inline-block; width:10px; height:10px; border-radius:5px; margin-right:6px }
+</style>
+</head>
+<body>
+<main>
+  <h1>Track beacon</h1>
+  <section>
+    <div class="row">
+      <button id="connect" class="main">Connect</button>
+      <button id="disconnect" hidden>Disconnect</button>
+      <span id="state" class="dim" role="status">Disconnect in your MeshCore app first. The tracker talks to one app at a time.</span>
+    </div>
+    <p id="nobt" class="dim" hidden>This browser can't use Bluetooth, so it can only show a route saved here earlier.
+      On an iPhone, open this page in the free <a href="https://apps.apple.com/app/id1492822055">Bluefy</a> browser. Elsewhere, use Chrome or Edge.</p>
+  </section>
+
+  <section>
+    <h2>Recording</h2>
+    <div class="row">
+      <button data-cmd="trk start">Start</button>
+      <button data-cmd="trk start quiet">Start without sending</button>
+      <button data-cmd="trk stop">Stop</button>
+      <button data-cmd="trk send">Send earlier positions</button>
+    </div>
+    <p id="status" class="mono dim"></p>
+  </section>
+
+  <section>
+    <h2>Route</h2>
+    <canvas id="map" aria-label="Map of the recorded route"></canvas>
+    <div id="tracks"></div>
+    <div class="row" style="margin-top:8px"><button id="load" data-needs>Load route</button><button id="forget" hidden>Remove from this phone</button><span id="progress" class="dim"></span></div>
+  </section>
+
+  <section>
+    <h2>Channel</h2>
+    <p class="dim">The name of a private channel you have already added in your MeshCore app. Positions go there as ordinary messages.</p>
+    <div class="row">
+      <input id="channel" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Channel name" maxlength="31">
+      <button id="setchannel" data-needs>Use</button>
+    </div>
+  </section>
+</main>
+<script>
+const NUS = n => `6e40000${n}-b5a3-f393-e0a9-e50e24dcca9e`;
+const CMD_SET_TIME = 6, CMD_CLI = 66, RESP_CLI = 29;
+const $ = id => document.getElementById(id);
+let rx, waiting = null, chain = Promise.resolve(), tracks = [];
+
+// Plays the part of the radio link. Tests replace it with window.hikeTransport
+async function openBluetooth(onFrame, onClose) {
+  if (!navigator.bluetooth) throw new Error('This browser cannot use Bluetooth');
+  const dev = await navigator.bluetooth.requestDevice({ filters: [{ services: [NUS(1)] }, { namePrefix: 'MeshCore' }], optionalServices: [NUS(1)] });
+  dev.addEventListener('gattserverdisconnected', onClose);
+  const svc = await (await dev.gatt.connect()).getPrimaryService(NUS(1));
+  const tx = await svc.getCharacteristic(NUS(3)), rxc = await svc.getCharacteristic(NUS(2));
+  tx.addEventListener('characteristicvaluechanged', e => { const v = e.target.value; onFrame(new Uint8Array(v.buffer, v.byteOffset, v.byteLength).slice()); });
+  await tx.startNotifications();
+  return { name: dev.name, close: () => dev.gatt.disconnect(),
+    send: bytes => rxc.writeValueWithResponse ? rxc.writeValueWithResponse(bytes) : rxc.writeValue(bytes) };
+}
+
+function onFrame(f) {
+  if (f[0] === RESP_CLI && waiting) { const w = waiting; waiting = null; clearTimeout(w.timer); w.resolve(new TextDecoder().decode(f.slice(1))); }
+}
+
+// One command at a time, in order
+function cli(text) {
+  const run = () => new Promise((resolve, reject) => {
+    if (!rx) return reject(new Error('Not connected'));
+    waiting = { resolve, timer: setTimeout(() => { waiting = null; reject(new Error('The tracker did not answer')); }, 8000) };
+    rx.send(Uint8Array.from([CMD_CLI, ...new TextEncoder().encode(text)])).catch(e => { clearTimeout(waiting?.timer); waiting = null; reject(e); });
+  });
+  const p = chain.then(run, run);
+  chain = p.catch(() => {});
+  return p;
+}
+
+const say = (msg, bad) => { $('state').textContent = msg; $('state').className = bad ? 'err' : 'dim'; };
+function enable(on) { document.querySelectorAll('[data-cmd],[data-needs]').forEach(b => b.disabled = !on); $('connect').hidden = on; $('disconnect').hidden = !on; }
+
+async function guard(fn) { try { await fn(); } catch (e) { say(e.message, true); } }
+
+async function refresh() {
+  const s = await cli('trk');
+  if (s.includes('Unknown command')) throw new Error('Connected, but this device does not run the track beacon firmware.');
+  $('status').textContent = s.replace(/^> /, '');
+}
+
+$('connect').onclick = () => guard(async () => {
+  say('Connecting...');
+  rx = await (window.hikeTransport || openBluetooth)(onFrame, () => { rx = null; enable(false); say('Disconnected'); });
+  const now = Math.floor(Date.now() / 1000);
+  await rx.send(Uint8Array.from([CMD_SET_TIME, now & 255, (now >> 8) & 255, (now >> 16) & 255, (now >>> 24) & 255]));
+  try { await refresh(); } catch (e) { rx.close(); rx = null; throw e; }
+  enable(true);
+  say('Connected to ' + rx.name);
+});
+
+$('disconnect').onclick = () => { const r = rx; rx = null; enable(false); say('Disconnected'); r?.close(); };
+
+document.querySelectorAll('[data-cmd]').forEach(b => b.onclick = () => guard(async () => { say(await cli(b.dataset.cmd)); await refresh(); }));
+$('setchannel').onclick = () => guard(async () => { say(await cli('trk channel ' + $('channel').value.trim())); await refresh(); });
+
+/* ---------- tracks ---------- */
+
+function decode(b64) {
+  const raw = Uint8Array.from(atob(b64), c => c.charCodeAt(0)), v = new DataView(raw.buffer), pts = [];
+  for (let i = 0; i + 15 <= raw.length; i += 15)
+    pts.push({ time: v.getUint32(i, true), lat: v.getInt32(i + 4, true) / 1e6, lon: v.getInt32(i + 8, true) / 1e6, alt: v.getInt16(i + 12, true), start: !!(raw[i + 14] & 1) });
+  return pts;
+}
+
+async function readRoute() {
+  const [, first, end] = (await cli('trk info')).split(' ');
+  const pts = [];
+  for (let seq = +first; seq < +end;) {
+    const [, next, b64] = (await cli('trk get ' + seq)).split(' ');
+    if (!(+next > seq)) break;
+    if (b64) pts.push(...decode(b64));
+    seq = +next;
+    $('progress').textContent = `${pts.length} points`;
+  }
+  return pts.length ? { mine: true, name: 'Route', pts } : null;
+}
+
+function metres(a, b) {
+  const r = Math.PI / 180, dLon = ((b.lon - a.lon + 540) % 360 - 180) * Math.cos((a.lat + b.lat) / 2 * r);
+  return Math.hypot(b.lat - a.lat, dLon) * 111320;
+}
+function stats(t) {
+  let d = 0, up = 0, ref = t.pts[0].alt;
+  t.pts.forEach((p, i) => {
+    if (i && !p.start) d += metres(t.pts[i - 1], p);
+    if (p.start) ref = p.alt;
+    if (p.alt - ref >= 10) { up += p.alt - ref; ref = p.alt; } else if (p.alt < ref) ref = p.alt;   // ignore GPS altitude noise
+  });
+  return { d, up };
+}
+const segments = pts => pts.reduce((s, p) => { if (p.start || !s.length) s.push([]); s[s.length - 1].push(p); return s; }, []);
+
+function gpx(t) {
+  const segs = segments(t.pts).map(s => '<trkseg>' + s.map(p =>
+    `<trkpt lat="${p.lat.toFixed(6)}" lon="${p.lon.toFixed(6)}"><ele>${p.alt}</ele><time>${new Date(p.time * 1000).toISOString()}</time></trkpt>`).join('') + '</trkseg>').join('\n');
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<gpx version="1.1" creator="MeshCore track beacon" xmlns="http://www.topografix.com/GPX/1/1">\n<trk><name>${t.name}</name>\n${segs}\n</trk></gpx>\n`;
+}
+
+function draw() {
+  const c = $('map'), dpr = devicePixelRatio || 1, w = c.clientWidth, h = c.clientHeight, g = c.getContext('2d');
+  c.width = w * dpr; c.height = h * dpr; g.scale(dpr, dpr);
+  const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+  g.font = '14px system-ui'; g.fillStyle = css('--dim');
+  const all = tracks.flatMap(t => t.pts);
+  if (!all.length) { g.fillText('No route loaded', 14, 26); return; }
+  const lon0 = all[0].lon, k = Math.cos(all[0].lat * Math.PI / 180);
+  const xy = p => [((p.lon - lon0 + 540) % 360 - 180) * k * 111320, p.lat * 111320];
+  const P = all.map(xy), xs = P.map(p => p[0]), ys = P.map(p => p[1]);
+  const lo = a => a.reduce((m, v) => Math.min(m, v)), hi = a => a.reduce((m, v) => Math.max(m, v));
+  const [x0, x1, y0, y1] = [lo(xs), hi(xs), lo(ys), hi(ys)], pad = 28;
+  const s = Math.min((w - 2 * pad) / Math.max(x1 - x0, 50), (h - 2 * pad) / Math.max(y1 - y0, 50));
+  const at = p => { const [x, y] = xy(p); return [w / 2 + (x - (x0 + x1) / 2) * s, h / 2 - (y - (y0 + y1) / 2) * s]; };
+  for (const t of tracks) {
+    g.strokeStyle = g.fillStyle = css(t.mine ? '--me' : '--peer'); g.lineWidth = 3; g.lineJoin = 'round';
+    for (const seg of segments(t.pts)) { g.beginPath(); seg.forEach((p, i) => g[i ? 'lineTo' : 'moveTo'](...at(p))); g.stroke(); }
+    g.beginPath(); g.arc(...at(t.pts[t.pts.length - 1]), 6, 0, 7); g.fill();
+  }
+  const bar = [50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000].filter(m => m * s < w / 3).pop() || 50;
+  g.fillStyle = css('--ink'); g.fillRect(14, h - 14, bar * s, 2); g.fillText(bar >= 1000 ? bar / 1000 + ' km' : bar + ' m', 14, h - 20);
+}
+
+// iPhone browsers save files through the share sheet; others download
+async function exportGpx(t) {
+  const name = `route-${new Date(t.pts[t.pts.length - 1].time * 1000).toISOString().slice(0, 10)}.gpx`, body = gpx(t);
+  const file = new File([body], name, { type: 'application/gpx+xml' });
+  const ios = /iPhone|iPad/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  if (ios && navigator.canShare?.({ files: [file] })) {
+    try { await navigator.share({ files: [file] }); return; } catch (e) { if (e.name === 'AbortError') return; }
+  }
+  if (ios) {      // no share sheet for files in this browser
+    await navigator.clipboard.writeText(body);
+    say('Copied the GPX text. Paste it into a file or message.');
+    return;
+  }
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(file); a.download = name; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+// A loaded route stays on this phone, so it can be looked at again without the tracker
+const SAVED = 'track-beacon';
+function save() {
+  try { localStorage.setItem(SAVED, JSON.stringify(tracks)); } catch { say('The route is too big to keep on this phone'); }
+  $('forget').hidden = !tracks.length;
+}
+function restore() {
+  try { tracks = JSON.parse(localStorage.getItem(SAVED)) || []; } catch { tracks = []; }
+  $('forget').hidden = !tracks.length;
+}
+$('forget').onclick = () => { tracks = []; try { localStorage.removeItem(SAVED); } catch {} $('forget').hidden = true; draw(); list(); };
+
+function list() {
+  $('tracks').replaceChildren(...tracks.map(t => {
+    const { d, up } = stats(t), row = document.createElement('div'), text = document.createElement('div'), b = document.createElement('button');
+    const last = new Date(t.pts[t.pts.length - 1].time * 1000).toLocaleString();
+    row.className = 'track';
+    text.innerHTML = `<span class="dot" style="background:var(--${t.mine ? 'me' : 'peer'})"></span>`;
+    text.append(t.name, Object.assign(document.createElement('div'), { className: 'dim', textContent: `${(d / 1000).toFixed(1)} km, ${Math.round(up)} m up, last point ${last}` }));
+    b.textContent = 'GPX';
+    b.onclick = () => guard(() => exportGpx(t));
+    row.append(text, b);
+    return row;
+  }));
+}
+
+$('load').onclick = () => guard(async () => {
+  $('load').disabled = true;
+  try {
+    const t = await readRoute();
+    tracks = t ? [t] : [];
+    save(); draw(); list();
+    $('progress').textContent = tracks.length ? '' : 'Nothing recorded yet';
+  } finally { $('load').disabled = !rx; }
+});
+
+enable(false);
+if (!navigator.bluetooth && !window.hikeTransport) { $('nobt').hidden = false; }
+restore(); draw(); list();
+addEventListener('resize', draw);
+navigator.serviceWorker?.register('sw.js').catch(() => {});    // so the page opens without signal
+</script>
+</body>
+</html>

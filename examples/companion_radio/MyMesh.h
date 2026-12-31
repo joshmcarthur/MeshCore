@@ -69,6 +69,9 @@
 #include <helpers/BaseChatMesh.h>
 #include <helpers/TransportKeyStore.h>
 #include <helpers/MeshEventListener.h>
+#ifdef TRACK_BEACON
+  #include "TrackHost.h"
+#endif
 
 /* -------------------------------------------------------------------------------------- */
 
@@ -188,6 +191,14 @@ public:
   }
 #endif
 
+#ifdef TRACK_BEACON
+  void beginTracker();      // call once GPS settings have been applied
+  void toggleTracking() override { tracker.toggle(); }
+  bool isTracking() const override { return tracker.isRecording(); }
+  void prepareShutdown() override { tracker.prepareShutdown(); }
+  void trackerFeedback(int f) { if (_listener) _listener->onTrackerFeedback(f); }
+#endif
+
   // To check if there is pending work
   bool hasPendingWork() const;
 
@@ -215,6 +226,11 @@ private:
   void saveChannels() { _store->saveChannels(this); }
   void saveContacts();
 
+#ifdef TRACK_BEACON
+  TrackHost track_host;
+  track::TrackBeacon tracker;
+  bool _remote_cli = false;    // set while running a command that came in over the mesh
+#endif
   DataStore* _store;
   NodePrefs _prefs;
   uint32_t pending_login;

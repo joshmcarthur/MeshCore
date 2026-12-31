@@ -79,6 +79,10 @@ public:
   void onQueueSizeChanged(int offline_queue_size) override;
   void onDiscoveredContact(ContactInfo &contact, bool is_new, uint8_t path_len, const uint8_t* path) override;
 
+#ifdef TRACK_BEACON
+  void onTrackerFeedback(int f) override;
+#endif
+
   // from AbstractUITask
   void notify(UIEventType t = UIEventType::none) override;
   void loop() override;
